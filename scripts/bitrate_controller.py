@@ -210,11 +210,9 @@ def _is_stall(sig: LinkSignals) -> bool:
     # Sink WFD IDR burst = decoder starved (not iw retry%).
     if sig.idr_requests is not None and int(sig.idr_requests) >= 2:
         return True
-    if sig.video_fps is not None:
-        v = float(sig.video_fps)
-        # Sagging but still encoding. fps=0 / tiny fps is capture stall.
-        if 5.0 <= v < 28.0:
-            return True
+    # A local capture/mux stall also reports fps in this band (DTS drops,
+    # buffer-pool pause). Cutting the bitrate and SIGUSR1-restarting made
+    # that worse. fps=0 stays a capture death, not a network stall.
     return False
 
 
@@ -286,7 +284,7 @@ def decide(
             stall=True,
         )
         nqp = _clamp_qp(qp + QP_STEP, cfg)
-        why = f"net_stall:fps={sig.video_fps}"
+        why = "net_stall:tx_dead"
         if sig.tx_failed_delta and int(sig.tx_failed_delta) > 0:
             why = f"net_stall:tx_failed={sig.tx_failed_delta}"
         elif sig.idr_requests and int(sig.idr_requests) >= 2:

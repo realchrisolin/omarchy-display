@@ -65,6 +65,67 @@ CAPTURE_PAUSED_FILE="$STATE_DIR/capture.paused"
 CAPTURE_ENCODE_FILE="$STATE_DIR/capture-encode"
 # Encode knobs for live SIGUSR1 restart (FluxCast reloads this into os.environ).
 ENCODE_ENV_FILE="$STATE_DIR/encode.env"
+# wf-recorder polls this and reopens the encoder in-process. A bitrate
+# apply must not SIGUSR1 capture: that resets PTS and the audio clock.
+ENCODE_RATE_FILE="$STATE_DIR/encode.rate"
+write_encode_rate_from_env() {
+  python3 - "$ENCODE_ENV_FILE" "$ENCODE_RATE_FILE" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+env_path, rate_path = Path(sys.argv[1]), Path(sys.argv[2])
+text = env_path.read_text() if env_path.is_file() else ""
+
+def grab(key: str) -> str:
+    m = re.search(rf"^{re.escape(key)}=(.*)$", text, re.M)
+    return m.group(1).strip() if m else ""
+
+def bits(raw: str) -> int:
+    m = re.match(r"^\s*([0-9]*\.?[0-9]+)\s*([KkMmGg])?", raw or "")
+    if not m or not m.group(1):
+        return 0
+    v = float(m.group(1))
+    unit = (m.group(2) or "").upper()
+    if unit == "G":
+        v *= 1_000_000_000
+    elif unit == "M":
+        v *= 1_000_000
+    elif unit == "K":
+        v *= 1000
+    return int(v)
+
+br = bits(grab("FLUXCAST_WFD_BITRATE") or grab("FLUXCAST_WFD_VAAPI_BITRATE"))
+peak = bits(grab("FLUXCAST_WFD_VAAPI_BITRATE")) or br
+if peak < br:
+    peak = br
+minr = max(br // 4, (br * 7) // 10) if br else 0
+try:
+    vbv = float(grab("FLUXCAST_WFD_VBV_MULTIPLIER") or "0.25")
+except ValueError:
+    vbv = 0.25
+vbv = max(0.05, min(0.25, vbv))
+buf = int(peak * vbv) if peak else 0
+try:
+    qmin = int(float(grab("FLUXCAST_WFD_VAAPI_QMIN") or "15"))
+    qmax = int(float(grab("FLUXCAST_WFD_VAAPI_QMAX") or "44"))
+except ValueError:
+    qmin, qmax = 15, 44
+lines = []
+if br:
+    lines.append(f"b={br}")
+if peak:
+    lines.append(f"maxrate={peak}")
+if minr:
+    lines.append(f"minrate={minr}")
+if buf:
+    lines.append(f"bufsize={buf}")
+lines.append(f"qmin={qmin}")
+lines.append(f"qmax={qmax}")
+rate_path.parent.mkdir(parents=True, exist_ok=True)
+rate_path.write_text("\n".join(lines) + "\n")
+PY
+}
 # Unix epoch written at PLAY. restart-capture / SIGUSR1 is deferred while
 # (now - stamp) < PLAY_GRACE_S. LG webOS TEARDOWN'd after three rebinds in ~50s.
 PLAY_GRACE_FILE="$STATE_DIR/play.grace"
@@ -732,12 +793,16 @@ PY
 }
 
 # Clear session pipe-fallback and prefer DMA-BUF for the default QVBR strategy.
+# Pass "keep" from restart_extend_capture so a starve fallback is not erased
+# by the restart that is supposed to apply it.
 prepare_dmabuf_settings() {
-  python3 - "$SETTINGS_FILE" "$PLUGIN_DIR/scripts/encode_strategy.py" <<'PY'
+  local mode="${1:-clear}"
+  python3 - "$SETTINGS_FILE" "$PLUGIN_DIR/scripts/encode_strategy.py" "$mode" <<'PY'
 import importlib.util, json, sys
 from pathlib import Path
 
 path, mod_path = Path(sys.argv[1]), Path(sys.argv[2])
+mode = sys.argv[3] if len(sys.argv) > 3 else "clear"
 spec = importlib.util.spec_from_file_location("encode_strategy", mod_path)
 mod = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
@@ -748,7 +813,7 @@ except Exception:
     data = {}
 if not isinstance(data, dict):
     data = {}
-applied = mod.prepare_dmabuf_settings(data)
+applied = mod.prepare_dmabuf_settings(data, clear_fallback=(mode != "keep"))
 path.write_text(json.dumps(data, indent=2) + "\n")
 print(json.dumps({"ok": True, **applied}, separators=(",", ":")))
 PY
@@ -1747,18 +1812,34 @@ restart_extend_capture() {
   # Mark capture paused for the UI watchdog so ensure-capture does not fire a
   # second SIGUSR1 mid-rebuild (double rebind → session death).
   printf '%s\n' "$(date -Iseconds 2>/dev/null || date)" >"$CAPTURE_PAUSED_FILE"
-  # Prefer DMA-BUF for default QVBR strategy before refreshing encode.env.
-  # Otherwise a stale session pipe-fallback rewrites PREF=vaapi and FluxCast
-  # permanently leaves DMA on the next SIGUSR1.
-  prepare_dmabuf_settings >>"$LOG_DIR/cast.log" 2>/dev/null || true
+  # Keep a session pipe fallback. Clearing it here made every starve
+  # restart rebuild DMA-BUF, which undershot again and restarted forever.
+  # A new cast still clears the fallback (prepare_dmabuf_settings default).
+  local _env_before=""
+  [[ -f "$ENCODE_ENV_FILE" ]] && _env_before="$(cat "$ENCODE_ENV_FILE" 2>/dev/null || true)"
+  prepare_dmabuf_settings keep >>"$LOG_DIR/cast.log" 2>/dev/null || true
   # Refresh encode.env from settings so FluxCast picks up bitrate/RC/quality
   # without a full reconnect (process environ is immutable after start).
   local _enc_summary=""
   _enc_summary="$(write_encode_env_from_settings 2>>"$LOG_DIR/cast.log" || true)"
+  local _env_after=""
+  [[ -f "$ENCODE_ENV_FILE" ]] && _env_after="$(cat "$ENCODE_ENV_FILE" 2>/dev/null || true)"
+  flux_pid="$(fluxcast_pid || true)"
+  # Same knobs and a live sender: do not SIGUSR1. Geometry drift and
+  # force still rebuild. A healthy capture is senders alive.
+  if [[ "$quick" != "force" && "$_env_before" == "$_env_after" ]]; then
+    local _alive="false"
+    _alive="$(capture_senders_alive 2>/dev/null || echo false)"
+    if [[ "$_alive" == "true" ]]; then
+      rm -f "$CAPTURE_PAUSED_FILE"
+      echo "[miracast-ctl] restart-capture skipped (encode unchanged)" >>"$LOG_DIR/cast.log"
+      echo "restarted=false healthy=true pid=${flux_pid}"
+      return 0
+    fi
+  fi
   if [[ -n "$_enc_summary" ]]; then
     echo "[miracast-ctl] restart-capture encode.env $_enc_summary" >>"$LOG_DIR/cast.log"
   fi
-  flux_pid="$(fluxcast_pid || true)"
   if [[ -n "$flux_pid" ]] && kill -USR1 "$flux_pid" 2>/dev/null; then
     capture_restarted=true
     if [[ "$quick" == "quick" ]]; then
@@ -1898,7 +1979,7 @@ ensure_extend_capture_healthy() {
     # Allow FluxCast auto-rebind / this restart to proceed.
     clear_capture_paused
     rm -f "$CAPTURE_GEOM_FILE"
-    info="$(restart_extend_capture)"
+    info="$(restart_extend_capture force)"
     restarted=true
     force="" # only force the first iteration
     flux_pid="$(echo "$info" | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
@@ -4558,7 +4639,10 @@ if profile == "best" and strategy == "smartview" and cap in ("vaapi", "dmabuf", 
     rc = str(settings.get("vaapiRcMode") or "CBR").strip().upper() or "CBR"
     if rc not in ("QVBR", "CBR", "VBR"):
         rc = "CBR"
-    async_d = "1" if cap == "vaapi" else "1"
+    # Pipe VAAPI hung with async_depth>1. DMA-BUF keeps the settings
+    # value (2): depth 1 fills the capture pool and pauses every ~25 s.
+    if cap == "vaapi":
+        async_d = "1"
     # quality 1–2 can hang the pipe; quality ≥5 starves DMA-BUF QVBR bits.
     try:
         qi = int(qual)
@@ -4652,6 +4736,7 @@ else:
 env_path.write_text("\n".join(lines) + "\n")
 print(f"rc={rc} bitrate={stream_br} peak={br} quality={qual} encode={cap} damage={dmg}")
 PY
+  write_encode_rate_from_env || true
 }
 
 read_capture_encode_pref() {
@@ -5834,6 +5919,7 @@ for o in data:
           --property=node.name=omarchy_speaker_tuning.miracast_feeder \
           --property=node.virtual=true \
           --rate=48000 --channels=2 --format=s16le --raw \
+          --latency-msec=20 \
           /dev/zero \
           >/dev/null 2>&1 &
         echo $! >"$AUDIO_SILENCE_PID_FILE"
@@ -7180,7 +7266,8 @@ print(str(s.get("vaapiQuality") or "5").strip() or "5")
 s=json.loads(sys.argv[1])
 print(str(s.get("vaapiAsyncDepth") or "2").strip() or "2")
 ' "$settings" 2>/dev/null || echo 2)"
-    _async="${FLUXCAST_WFD_VAAPI_ASYNC_DEPTH:-$_async}"
+    # Settings win. A leftover FLUXCAST_WFD_VAAPI_ASYNC_DEPTH=1 in the
+    # caller environment was pinning DMA-BUF back to a serial encode.
     # Pipe VAAPI: quality<4 or async>1 hung on-device (bufs_size → audio-only).
     _ce="$(python3 -c 'import json,sys
 s=json.loads(sys.argv[1])
@@ -8023,7 +8110,13 @@ data["vaapiBitrate"] = br
 data["encodeWfdBitrateMbps"] = round(kbps / 1000.0, 3)
 data["encodeCongestionBitrateMbps"] = round(kbps / 1000.0, 3)
 data["vaapiGop"] = int(data.get("vaapiGop") or 60) or 60
-data["vaapiAsyncDepth"] = 1
+# Do not pin async_depth to 1. That serializes VAAPI and the capture
+# path then misses the frame interval. Keep a depth of at least 2.
+try:
+    _async = int(data.get("vaapiAsyncDepth") or 2)
+except (TypeError, ValueError):
+    _async = 2
+data["vaapiAsyncDepth"] = _async if _async >= 2 else 2
 if qp:
     data["vaapiQp"] = int(qp)
 if qp_min:
@@ -8044,14 +8137,12 @@ PY
     emit '{"ok":false,"error":"set-bitrate-kbps failed"}'
     return 1
   }
-  if is_running; then
-    local info
-    info="$(restart_extend_capture 2>>"$LOG_DIR/cast.log" || true)"
-    [[ "$info" == *"restarted=true"* ]] && restarted=true
-  else
-    write_encode_env_from_settings >/dev/null || true
-  fi
-  echo "$(date -Iseconds) [miracast-ctl] set-bitrate-kbps $out restarted=$restarted" >>"$LOG_DIR/cast.log"
+  # Write encode.env and encode.rate. A running wf-recorder polls the
+  # rate file and reopens the encoder. Do not SIGUSR1: that rebuilds
+  # capture and steps the program clock.
+  write_encode_env_from_settings >/dev/null || true
+  restarted=false
+  echo "$(date -Iseconds) [miracast-ctl] set-bitrate-kbps $out restarted=$restarted (in-place rate file)" >>"$LOG_DIR/cast.log"
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d["captureRestarted"]=sys.argv[2]=="true"; print(json.dumps(d,separators=(",",":")))' \
     "$out" "$restarted"
 }
@@ -8096,7 +8187,11 @@ data["vaapiBitrate"] = fmt(nxt)
 data["encodeWfdBitrateMbps"] = round(nxt, 3)
 data["encodeCongestionBitrateMbps"] = round(nxt, 3)
 data["vaapiGop"] = int(data.get("vaapiGop") or 60) or 60
-data["vaapiAsyncDepth"] = 1
+try:
+    _async = int(data.get("vaapiAsyncDepth") or 2)
+except (TypeError, ValueError):
+    _async = 2
+data["vaapiAsyncDepth"] = _async if _async >= 2 else 2
 if int(str(data.get("vaapiQuality") or "5")) < 3:
     data["vaapiQuality"] = "3"
 if not data.get("vaapiQp"):
@@ -8108,14 +8203,9 @@ PY
     emit '{"ok":false,"error":"congestion-cut failed"}'
     return 1
   }
-  if is_running; then
-    local info
-    info="$(restart_extend_capture 2>>"$LOG_DIR/cast.log" || true)"
-    [[ "$info" == *"restarted=true"* ]] && restarted=true
-  else
-    write_encode_env_from_settings >/dev/null || true
-  fi
-  echo "$(date -Iseconds) [miracast-ctl] congestion-cut $out restarted=$restarted" >>"$LOG_DIR/cast.log"
+  write_encode_env_from_settings >/dev/null || true
+  restarted=false
+  echo "$(date -Iseconds) [miracast-ctl] congestion-cut $out restarted=$restarted (in-place rate file)" >>"$LOG_DIR/cast.log"
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d["captureRestarted"]=sys.argv[2]=="true"; print(json.dumps(d,separators=(",",":")))' \
     "$out" "$restarted"
 }

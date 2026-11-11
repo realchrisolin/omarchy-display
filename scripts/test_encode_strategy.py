@@ -136,7 +136,7 @@ class EncodeStrategyTest(unittest.TestCase):
         for _ in range(es.STARVE_TICKS - 1):
             hit, streak, reason = es.dmabuf_qvbr_starving(
                 capture_path="dmabuf",
-                rc_mode="QVBR",
+                rc_mode="CBR",
                 strategy="smartview",
                 air_tx_mbps=1.0,
                 target_mbps=45.0,
@@ -147,7 +147,7 @@ class EncodeStrategyTest(unittest.TestCase):
             self.assertIn("streak", reason)
         hit, streak, reason = es.dmabuf_qvbr_starving(
             capture_path="dmabuf",
-            rc_mode="QVBR",
+            rc_mode="CBR",
             strategy="smartview",
             air_tx_mbps=1.0,
             target_mbps=45.0,
@@ -156,6 +156,57 @@ class EncodeStrategyTest(unittest.TestCase):
         )
         self.assertTrue(hit)
         self.assertIn("starve", reason)
+
+    def test_still_qvbr_at_two_mbps_is_not_starving(self):
+        hit, streak, reason = es.dmabuf_qvbr_starving(
+            capture_path="dmabuf",
+            rc_mode="QVBR",
+            strategy="smartview",
+            air_tx_mbps=1.9,
+            target_mbps=14.0,
+            video_fps=60.0,
+            streak=2,
+        )
+        self.assertFalse(hit)
+        self.assertEqual(streak, 0)
+        self.assertEqual(reason, "qvbr_quiet")
+
+    def test_still_cbr_under_floor_still_starves(self):
+        streak = 0
+        for _ in range(es.STARVE_TICKS - 1):
+            hit, streak, reason = es.dmabuf_qvbr_starving(
+                capture_path="dmabuf",
+                rc_mode="CBR",
+                strategy="smartview",
+                air_tx_mbps=1.9,
+                target_mbps=14.0,
+                video_fps=60.0,
+                streak=streak,
+            )
+            self.assertFalse(hit)
+            self.assertIn("streak", reason)
+        hit, streak, reason = es.dmabuf_qvbr_starving(
+            capture_path="dmabuf",
+            rc_mode="CBR",
+            strategy="smartview",
+            air_tx_mbps=1.9,
+            target_mbps=14.0,
+            video_fps=60.0,
+            streak=streak,
+        )
+        self.assertTrue(hit)
+        self.assertIn("starve", reason)
+
+    def test_prepare_restart_keeps_pipe_fallback(self):
+        s = {
+            "encodeStrategy": "smartview",
+            "encodeStrategyFallback": "pipe",
+            "captureEncode": "dmabuf",
+            "vaapiRcMode": "QVBR",
+        }
+        es.prepare_dmabuf_settings(s, clear_fallback=False)
+        self.assertEqual(s["encodeStrategyFallback"], "pipe")
+        self.assertEqual(s["captureEncode"], "dmabuf")
 
     def test_quiet_qvbr_not_starving(self):
         # Healthy QVBR on quiet UI ~4–8 Mbps must not trip fallback.

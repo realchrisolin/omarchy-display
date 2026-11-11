@@ -102,16 +102,24 @@ def uses_sv_abr(settings: dict[str, Any]) -> bool:
     return strategy == "smartview" and profile == "best"
 
 
-def prepare_dmabuf_settings(settings: dict[str, Any]) -> dict[str, Any]:
+def prepare_dmabuf_settings(
+    settings: dict[str, Any],
+    *,
+    clear_fallback: bool = True,
+) -> dict[str, Any]:
     """Prefer DMA-BUF for the default QVBR encode strategy.
 
-    Clears session pipe-fallback so a fresh cast retries DMA-BUF. Does not
-    override an explicit engine pin (``encodeStrategyPinnedEngine``).
+    A fresh cast clears session pipe-fallback so DMA-BUF is tried again.
+    A capture restart must pass ``clear_fallback=False``: the restart is
+    how a starve fallback is applied, and clearing it here rebuilt DMA-BUF
+    and signed the same failure on the next tick.
+    Does not override an explicit engine pin (``encodeStrategyPinnedEngine``).
     """
     if not isinstance(settings, dict):
         raise TypeError("settings must be a dict")
     strat = normalize_strategy(settings.get("encodeStrategy"))
-    settings["encodeStrategyFallback"] = ""
+    if clear_fallback:
+        settings["encodeStrategyFallback"] = ""
     if strat == "smartview":
         settings["vaapiIQfactor"] = QVBR_I_QFACTOR
         rc = str(settings.get("vaapiRcMode") or SMARTVIEW_RC_MODE).strip().upper()
@@ -119,7 +127,9 @@ def prepare_dmabuf_settings(settings: dict[str, Any]) -> dict[str, Any]:
             rc = SMARTVIEW_RC_MODE
         settings["vaapiRcMode"] = rc
     if strat == "smartview" and not settings.get("encodeStrategyPinnedEngine"):
-        settings["captureEncode"] = "dmabuf"
+        fallback = str(settings.get("encodeStrategyFallback") or "").strip().lower()
+        if clear_fallback or fallback != "pipe":
+            settings["captureEncode"] = "dmabuf"
         settings["encodeStrategyAbr"] = "sv"
         try:
             q = int(str(settings.get("vaapiQuality") or "3"))
@@ -134,7 +144,10 @@ def prepare_dmabuf_settings(settings: dict[str, Any]) -> dict[str, Any]:
         settings.setdefault("vaapiBitrate", settings.get("bitrate") or SMARTVIEW_BITRATE)
         if settings.get("encodeWfdBitrateMbps") is None:
             settings["encodeWfdBitrateMbps"] = SMARTVIEW_BITRATE_MBPS
-        settings["vaapiAsyncDepth"] = 1
+        # Depth 1 serializes VAAPI. Capture then fills the pool and pauses
+        # for several seconds about twice a minute. Depth 2 overlaps one
+        # frame and holds the 60 fps interval.
+        settings["vaapiAsyncDepth"] = 2
         sm = str(settings.get("streamMode") or "")
         one_sec = 30 if ("p30" in sm and "p60" not in sm) else 60
         rc_now = str(settings.get("vaapiRcMode") or "").upper()
@@ -190,7 +203,7 @@ def apply_to_settings(
 
     if strat == "smartview":
         settings["vaapiRcMode"] = SMARTVIEW_RC_MODE
-        settings["vaapiAsyncDepth"] = 1
+        settings["vaapiAsyncDepth"] = 2
         # Pipe hang floor is quality≥3; DMA-BUF also needs a low quality
         # index (faster=higher starves bits — quality=7 delivered ~4 Mbps).
         try:
@@ -262,6 +275,15 @@ def dmabuf_qvbr_starving(
     # Require known healthy fps so quiet UI / rebind does not false-trigger.
     if video_fps is None or not (28.0 <= float(video_fps) <= 120.0):
         return False, 0, "fps_unknown"
+    # QVBR on a still desktop is supposed to undershoot. ~2 Mbps at 60 fps
+    # is a quiet picture, not a DMA-BUF failure. CBR/VBR must hold the target.
+    # Near-zero air with a reported frame rate is still a dead encoder.
+    if (
+        rc == "QVBR"
+        and 0.3 <= float(air_tx_mbps) < STARVE_ABS_MBPS
+        and 28.0 <= float(video_fps) <= 120.0
+    ):
+        return False, 0, "qvbr_quiet"
     if float(air_tx_mbps) < STARVE_ABS_MBPS:
         new_streak = int(streak) + 1
         if new_streak >= STARVE_TICKS:

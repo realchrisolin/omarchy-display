@@ -266,11 +266,13 @@ def _video_fps_healthy(vfps: float | None, *, min_fps: float = 20.0) -> bool:
     if vfps is None:
         return False
     v = float(vfps)
+    # A reading above 120 is a counter glitch, not a dead encoder.
     if v < 0.0 or v > 120.0:
         return True
-    if 0.0 < v < 15.0:
-        return True
-    return v >= float(min_fps)
+    # Any positive rate means frames are still coming out. The 15–20 band
+    # used to count as dead, so a capture pause (pool high-water) plus
+    # quiet QVBR was a network stall and SIGUSR1'd the audio clock.
+    return v > 0.0
 
 
 def _soft_tx_counts_as_stall(
@@ -288,11 +290,13 @@ def _soft_tx_counts_as_stall(
     """
     if mbps is None:
         return False
-    if mbps < 0.15:
+    # Near-zero TX is a dead path. Quiet QVBR under stall_mbps is not,
+    # while the sender is still producing frames.
+    if mbps < 0.15 and (vfps is None or float(vfps) <= 0.0):
         return True
     if vfps is None:
         return False
-    if mbps < stall_mbps and not _video_fps_healthy(vfps):
+    if mbps < 0.15 and not _video_fps_healthy(vfps):
         return True
     return False
 

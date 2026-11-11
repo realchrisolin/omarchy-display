@@ -30,7 +30,26 @@ class BitrateControllerTest(unittest.TestCase):
         self.assertLess(d.kbps, 2048)
         self.assertGreaterEqual(d.kbps, bc.STALL_MIN_KBPS)
 
-    def test_stall_decreases(self):
+    def test_quiet_qvbr_does_not_cut(self):
+        cfg = bc.BitrateConfig(init_kbps=7800, min_kbps=1500, max_kbps=14000)
+        st = bc.BitrateState(kbps=7800, qp=15)
+        d = bc.decide(
+            st,
+            bc.LinkSignals(
+                stalled=False,
+                video_fps=18.0,
+                air_tx_mbps=2.0,
+                link_capacity_mbps=26.0,
+            ),
+            cfg,
+            cooldown_ok=True,
+        )
+        self.assertFalse(d.changed)
+        self.assertEqual(d.kbps, 7800)
+        self.assertNotIn("net_stall", d.reason)
+
+    def test_local_fps_sag_does_not_demote(self):
+        """Capture/mux drops report ~15–22 fps with a healthy link."""
         cfg = bc.BitrateConfig(init_kbps=10000, min_kbps=1500, max_kbps=15000)
         st = bc.BitrateState(kbps=10000, qp=22)
         d = bc.decide(
@@ -39,9 +58,9 @@ class BitrateControllerTest(unittest.TestCase):
             cfg,
             cooldown_ok=True,
         )
-        self.assertTrue(d.changed)
-        self.assertLess(d.kbps, 10000)
-        self.assertIn("net_stall", d.reason)
+        self.assertFalse(d.changed)
+        self.assertEqual(d.kbps, 10000)
+        self.assertNotIn("net_stall", d.reason)
 
     def test_retry_percent_does_not_demote(self):
         """iw retry% is not Smart View RR — must not invent LOSS."""
@@ -286,9 +305,10 @@ class BitrateControllerTest(unittest.TestCase):
         sig = bc.LinkSignals(stalled=False, video_fps=0.0, tx_failed_delta=0)
         self.assertFalse(bc._is_stall(sig))
 
-    def test_fps_sag_is_air_stall(self):
-        sig = bc.LinkSignals(stalled=False, video_fps=18.0)
-        self.assertTrue(bc._is_stall(sig))
+    def test_fps_sag_is_not_air_stall(self):
+        """Local capture drops sit in this band. The link is a separate signal."""
+        sig = bc.LinkSignals(stalled=False, video_fps=18.0, tx_failed_delta=0)
+        self.assertFalse(bc._is_stall(sig))
 
     def test_climb_10pct_applies_after_interval(self):
         """Samsung +10% (2300→2530) must apply; 15% gate used to block forever."""

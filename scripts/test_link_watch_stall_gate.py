@@ -30,7 +30,9 @@ class LinkWatchStallGateTest(unittest.TestCase):
     def test_video_fps_healthy(self):
         self.assertTrue(self.m._video_fps_healthy(30.0))
         self.assertTrue(self.m._video_fps_healthy(20.0))
-        self.assertFalse(self.m._video_fps_healthy(19.9))
+        self.assertTrue(self.m._video_fps_healthy(18.0))
+        self.assertTrue(self.m._video_fps_healthy(16.0))
+        self.assertFalse(self.m._video_fps_healthy(0.0))
         self.assertFalse(self.m._video_fps_healthy(None))
 
     def test_waydroid_soft_tx_not_stall(self):
@@ -50,9 +52,12 @@ class LinkWatchStallGateTest(unittest.TestCase):
         self.assertFalse(
             self.m._soft_tx_counts_as_stall(2.0, 10.6, stall_mbps=3.0)
         )
-        # Truly soft fps (below healthy, above unknown band) still stalls.
-        self.assertTrue(
+        # Capture-pause fps in the teens with quiet QVBR is not a stall.
+        self.assertFalse(
             self.m._soft_tx_counts_as_stall(2.0, 16.0, stall_mbps=3.0)
+        )
+        self.assertFalse(
+            self.m._soft_tx_counts_as_stall(2.0, 18.0, stall_mbps=3.0)
         )
         # AAC: no video_frames (fps=None). Moving TX is not a stall.
         self.assertFalse(
@@ -64,10 +69,14 @@ class LinkWatchStallGateTest(unittest.TestCase):
 
     def test_near_zero_tx_is_stall(self):
         self.assertTrue(
-            self.m._soft_tx_counts_as_stall(0.05, 30.0, stall_mbps=3.0)
+            self.m._soft_tx_counts_as_stall(0.05, 0.0, stall_mbps=3.0)
         )
         self.assertTrue(
             self.m._soft_tx_counts_as_stall(0.05, None, stall_mbps=3.0)
+        )
+        # Frames still advancing: a TX counter glitch is not a stall.
+        self.assertFalse(
+            self.m._soft_tx_counts_as_stall(0.05, 30.0, stall_mbps=3.0)
         )
 
     def test_recent_video_fps_from_log(self):
