@@ -388,8 +388,28 @@ Column {
     // without restoring saved settings over the change being tried.
     onSettingsApplied: applier.apply(true)
     onKept: function(settings) {
-      if (root.propertiesTile) orderFile.saveSettings(root.propertiesTile.key, settings)
+      if (!root.propertiesTile) return
+      var internal = LayoutModel.isInternal({ name: root.propertiesTile.name })
+      var next = {}
+      var scale = undefined
+      for (var k in settings) {
+        if (!Object.prototype.hasOwnProperty.call(settings, k)) continue
+        if (internal && (k === "scale" || k === "vrr")) {
+          if (k === "scale") scale = settings[k]
+          continue
+        }
+        next[k] = settings[k]
+      }
+      if (internal) next.scale = null
+      orderFile.saveSettings(root.propertiesTile.key, next)
+      if (scale === undefined) return
+      scaleProc.command = ["bash", "-c", "omarchy-hyprland-monitor-scaling " + scale]
+      scaleProc.running = true
     }
+  }
+
+  Process {
+    id: scaleProc
   }
 
   LayoutApplier {

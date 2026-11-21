@@ -590,6 +590,17 @@ test("pendingSettings looks up identical monitors by output name and skips match
   assert.deepEqual(pending, [{ name: "DP-1", settings: { scale: 1.25 } }])
 })
 
+test("pendingSettings does not reapply the internal panel scale or vrr", () => {
+  const edp = { name: "eDP-1", description: "Chimei Innolux Corporation 0x14E7", width: 1920, height: 1080, scale: 1, transform: 0, refreshRate: 60, vrr: false, disabled: false, mirrorOf: "none" }
+  const layout = {
+    order: [],
+    monitors: {
+      [Model.monitorKey(edp)]: { mode: "1920x1080@60", scale: 1.6, transform: 0, vrr: 2 }
+    }
+  }
+  assert.deepEqual(Model.pendingSettings([edp], layout), [])
+})
+
 test("pendingSettings ignores disabled monitors and entries with no saved settings", () => {
   const a = { ...dell("DP-1", 0, "S1"), disabled: true }
   const layout = { order: [], monitors: { "Dell Inc. DELL P2419H S1": { scale: 1.25 } } }
@@ -608,6 +619,16 @@ test("physicalReloadLua writes scale/transform for hardware outputs and skips Mi
   assert.match(lua, /output = "DP-2"/)
   assert.match(lua, /scale = 1\.25/)
   assert.match(lua, /transform = 2/)
+  const edpLine = lua.split("\n").find((line) => line.indexOf('output = "eDP-1"') >= 0)
+  assert.equal(/scale =/.test(edpLine), false)
+  assert.equal(/vrr =/.test(edpLine), false)
+  const savedEdp = Model.physicalReloadLua([laptop], {
+    order: [Model.monitorKey(laptop)],
+    monitors: { [Model.monitorKey(laptop)]: { scale: 1.6, vrr: 2 } }
+  })
+  const savedLine = savedEdp.split("\n").find((line) => line.indexOf('output = "eDP-1"') >= 0)
+  assert.equal(/scale =/.test(savedLine), false)
+  assert.equal(/vrr =/.test(savedLine), false)
   assert.equal(/output = "persistent-miracast"/.test(lua), false)
   assert.equal(/output = "HEADLESS/.test(lua), false)
 })
@@ -685,15 +706,15 @@ test("withExternal round-trips and defaults to extend", () => {
   assert.equal(Model.withMonitorSettings(layout, "a", { scale: 2 }).withExternal, "external-only")
 })
 
-test("shouldHoldLayout is true only during P2P/RTSP handshake", () => {
+test("shouldHoldLayout is true during handshake and a live cast", () => {
   assert.equal(Model.shouldHoldLayout({ phase: "connecting" }), true)
   assert.equal(Model.shouldHoldLayout({ phase: "dhcp" }), true)
   assert.equal(Model.shouldHoldLayout({ phase: "rtsp" }), true)
-  assert.equal(Model.shouldHoldLayout({ phase: "streaming" }), false)
+  assert.equal(Model.shouldHoldLayout({ phase: "streaming" }), true)
   assert.equal(Model.shouldHoldLayout({ phase: "idle" }), false)
   assert.equal(Model.shouldHoldLayout({}), false)
   assert.equal(Model.shouldHoldLayout({ phase: "idle" }, true), true)
-  assert.equal(Model.shouldHoldLayout({ phase: "streaming" }, true), false)
+  assert.equal(Model.shouldHoldLayout({ phase: "streaming" }, true), true)
 })
 
 test("Win+P ignores Miracast virtual heads as externals", () => {

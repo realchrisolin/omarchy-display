@@ -502,13 +502,13 @@ function withExternalMode(layout, mode) {
   return copy
 }
 
-// True while Miracast is in P2P/RTSP handshake. Layout must not modeset eDP
-// in that window (GO Neg + eDP place has locked i915 on kenya).
-// connecting.lock covers the gap before status.json says connecting; once
-// streaming, layout may apply to physical monitors again.
+// True while a layout apply would modeset during a cast. Handshake holds
+// were already here. Streaming holds too: a config reload must not reseat
+// persistent-miracast or rewrite monitors-layout.lua under a live capture.
 function shouldHoldLayout(status, lockPresent) {
   var phase = String((status && status.phase) || "").toLowerCase()
   if (phase === "connecting" || phase === "dhcp" || phase === "rtsp") return true
+  if (phase === "streaming") return true
   if (lockPresent && phase !== "streaming") return true
   return false
 }
@@ -815,6 +815,10 @@ function pendingSettings(monitors, layout) {
     var settings = monitorSettings[monitorKey(monitor, shared)]
     if (!settings) settings = monitorSettings[String(monitor.name || "")]
     if (!settings) continue
+    // The internal panel's scale is Omarchy's omarchy_monitor_scale.
+    // Its CRTC is not VRR-capable, so a saved vrr 2 must not ride along
+    // and replace that scale rule.
+    settings = settingsForRule(monitor, settings)
     if (settingsMatch(monitor, settings)) continue
     result.push({ name: String(monitor.name), settings: settings })
   }
@@ -823,6 +827,22 @@ function pendingSettings(monitors, layout) {
 
 function settingsToLua(pending) {
   return (pending || []).map(function(p) { return settingsRule(p.name, p.settings) }).join("\n")
+}
+
+// Fields safe to put in an hl.monitor rule. eDP scale is owned by
+// omarchy-hyprland-monitor-scaling. eDP vrr is omitted until the
+// connector advertises vrr_capable.
+function settingsForRule(monitor, settings) {
+  var out = {}
+  settings = settings || {}
+  for (var k in settings) {
+    if (Object.prototype.hasOwnProperty.call(settings, k)) out[k] = settings[k]
+  }
+  if (isInternal(monitor)) {
+    delete out.scale
+    delete out.vrr
+  }
+  return out
 }
 
 // Merge live arrangeable (non-virtual) settings into layout.monitors so
@@ -843,14 +863,17 @@ function snapshotPhysicalSettings(monitors, layout) {
     var prev = monitorsOut[key] || {}
     // Never copy live over a saved scale/rotation — after hyprctl reload
     // live is Hyprland defaults until JSON is applied.
-    monitorsOut[key] = cleanSettings({
+    var stored = {
       mode: prev.mode !== undefined ? prev.mode : live.mode,
-      scale: prev.scale !== undefined ? prev.scale : live.scale,
       transform: prev.transform !== undefined ? prev.transform : live.transform,
-      vrr: prev.vrr !== undefined ? prev.vrr : live.vrr,
       bitdepth: prev.bitdepth !== undefined ? prev.bitdepth : live.bitdepth,
       cm: prev.cm !== undefined ? prev.cm : live.cm
-    })
+    }
+    if (!isInternal(m)) {
+      stored.scale = prev.scale !== undefined ? prev.scale : live.scale
+      stored.vrr = prev.vrr !== undefined ? prev.vrr : live.vrr
+    }
+    monitorsOut[key] = cleanSettings(stored)
   }
   return {
     order: (layout && layout.order) || [],
@@ -861,7 +884,8 @@ function snapshotPhysicalSettings(monitors, layout) {
 }
 
 // hl.monitor rules for physical outputs only, for ~/.config/hypr/monitors-layout.lua.
-// hyprctl reload reads this after monitors.lua so DP-2 scale/rotation persist.
+// External scale and rotation survive hyprctl reload. The internal panel's
+// scale stays in monitors.lua (omarchy_monitor_scale). eDP vrr is omitted.
 function physicalReloadLua(monitors, layout) {
   var list = (monitors || []).filter(isArrangeable)
   var header = [
@@ -891,12 +915,20 @@ function physicalReloadLua(monitors, layout) {
     var mode = prev.mode !== undefined ? prev.mode : live.mode
     if (mode) parts.push("mode = " + luaString(mode))
     if (pos) parts.push("position = " + luaString(pos.x + "x" + pos.y))
-    var scale = prev.scale !== undefined ? prev.scale : live.scale
-    parts.push("scale = " + scale)
+    var internal = isInternal(m)
+    // eDP scale stays in monitors.lua. This file is loaded second and
+    // hl.monitor overlays the fields it names, so a scale here would
+    // replace omarchy_monitor_scale on every reload.
+    if (!internal) {
+      var scale = prev.scale !== undefined ? prev.scale : live.scale
+      parts.push("scale = " + scale)
+    }
     var transform = prev.transform !== undefined ? prev.transform : live.transform
     parts.push("transform = " + transform)
-    var vrr = prev.vrr !== undefined ? prev.vrr : live.vrr
-    if (vrr !== undefined) parts.push("vrr = " + vrr)
+    if (!internal) {
+      var vrr = prev.vrr !== undefined ? prev.vrr : live.vrr
+      if (vrr !== undefined) parts.push("vrr = " + vrr)
+    }
     var bitdepth = prev.bitdepth !== undefined ? prev.bitdepth : live.bitdepth
     if (bitdepth !== undefined) parts.push("bitdepth = " + bitdepth)
     var cm = prev.cm !== undefined ? prev.cm : live.cm

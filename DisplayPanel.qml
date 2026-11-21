@@ -423,9 +423,15 @@ Panel {
     if (!actionProc.running) actionProc.running = true
   }
 
+  // The clamshell watch reapplies omarchy_monitor_scale from monitors.lua
+  // every 2s while the virtual head exists. The layout file must not keep
+  // a second scale for that watch to fight.
   function setScale(scale) {
     var cleaned = root.effectiveScale(scale)
-    arrangement.rememberSettings(root.focusedMonitor, { scale: Number(cleaned) })
+    if (!cleaned || actionProc.running) return
+    arrangement.forgetSetting(root.focusedMonitor, "scale")
+    actionProc.command = ["bash", "-c", "omarchy-hyprland-monitor-scaling " + cleaned]
+    actionProc.running = true
   }
 
   // Names no command: actionProc is shared, and either caller above may already
