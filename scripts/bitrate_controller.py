@@ -50,6 +50,8 @@ STALL_DECREASE_FACTOR = 0.65
 
 # Outer safety vs iw MCS (Samsung max ≪ MCS on HT20; rarely binds).
 CAPACITY_FRAC = 0.75
+# 48 kHz 16-bit stereo LPCM. It shares the air with the video.
+AUDIO_KBPS = 1_536
 
 # VAAPI QVBR under-fill → sharpen QP toward encode setpoint (not MCS fill).
 FILL_LOW_FRAC = 0.55
@@ -167,12 +169,14 @@ def _clamp_kbps(
     capacity_mbps: Optional[float],
     *,
     stall: bool = False,
+    retry_ratio: float = 0.0,
 ) -> int:
     lo, hi = int(cfg.min_kbps), int(cfg.max_kbps)
     if stall:
         lo = min(lo, STALL_MIN_KBPS)
-    if capacity_mbps is not None and capacity_mbps > 1.0:
-        hi = min(hi, int(capacity_mbps * 1000 * CAPACITY_FRAC))
+    air = air_budget_kbps(capacity_mbps, retry_ratio)
+    if air is not None:
+        hi = min(hi, air)
         hi = max(hi, lo)
     return max(lo, min(hi, int(kbps)))
 
@@ -200,6 +204,22 @@ def _rtcp_loss_fraction(sig: LinkSignals) -> Optional[float]:
     return max(0.0, min(1.0, float(sig.loss_fraction)))
 
 
+def _retry_ratio(sig: LinkSignals) -> float:
+    """Window retry ratio. ``retry_percent`` is 0–100 from iw deltas."""
+    if sig.retry_percent is None:
+        return 0.0
+    return max(0.0, min(0.95, float(sig.retry_percent) / 100.0))
+
+
+def air_budget_kbps(capacity_mbps: Optional[float], retry_ratio: float = 0.0) -> Optional[int]:
+    """Usable video rate: η × PHY × (1 − retries) minus LPCM."""
+    if capacity_mbps is None or float(capacity_mbps) <= 1.0:
+        return None
+    r = max(0.0, min(0.95, float(retry_ratio)))
+    budget = float(capacity_mbps) * 1000.0 * CAPACITY_FRAC * (1.0 - r) - AUDIO_KBPS
+    return max(0, int(budget))
+
+
 def _is_stall(sig: LinkSignals) -> bool:
     """Air/decoder stall only. fps=0 is capture death (VIDEO_STALL rebind), not NetStall."""
     if sig.stalled:
@@ -207,9 +227,9 @@ def _is_stall(sig: LinkSignals) -> bool:
     # Hard delivery failure (tx_failed) ≈ NetworkStall / path death.
     if sig.tx_failed_delta is not None and int(sig.tx_failed_delta) > 0:
         return True
-    # Sink WFD IDR burst = decoder starved (not iw retry%).
-    if sig.idr_requests is not None and int(sig.idr_requests) >= 2:
-        return True
+    # An IDR request is the sink asking for a clean frame. It is not
+    # evidence the air cannot carry the rate. Cutting bitrate on it
+    # made 1080p60 pump between 5 and 8 Mbps.
     # A local capture/mux stall also reports fps in this band (DTS drops,
     # buffer-pool pause). Cutting the bitrate and SIGUSR1-restarting made
     # that worse. fps=0 stays a capture death, not a network stall.
@@ -249,8 +269,10 @@ def decide(
     cooldown_ok: bool,
 ) -> BitrateDecision:
     """QVBR strategy tick — Samsung table + RR/NetStall roles (no iw-retry LOSS)."""
-    kbps = _clamp_kbps(state.kbps, cfg, sig.link_capacity_mbps)
+    retry_ratio = _retry_ratio(sig)
+    kbps = _clamp_kbps(state.kbps, cfg, sig.link_capacity_mbps, retry_ratio=retry_ratio)
     qp = _clamp_qp(getattr(state, "qp", DEFAULT_QP), cfg)
+    ceiling = _clamp_kbps(10**9, cfg, sig.link_capacity_mbps, retry_ratio=retry_ratio)
     good = int(state.good_streak)
     bad = int(state.bad_streak)
     underfill = int(getattr(state, "underfill_streak", 0) or 0)
@@ -282,6 +304,7 @@ def decide(
             cfg,
             sig.link_capacity_mbps,
             stall=True,
+            retry_ratio=retry_ratio,
         )
         nqp = _clamp_qp(qp + QP_STEP, cfg)
         why = "net_stall:tx_dead"
@@ -302,7 +325,12 @@ def decide(
 
     # LOSS case — only real RTCP RR (Smart View). iw retry% is ignored.
     if loss is not None and loss >= LOSS_FRACTION_HIGH:
-        nxt = _clamp_kbps(int(kbps * DECREASE_FACTOR), cfg, sig.link_capacity_mbps)
+        nxt = _clamp_kbps(
+            int(kbps * DECREASE_FACTOR),
+            cfg,
+            sig.link_capacity_mbps,
+            retry_ratio=retry_ratio,
+        )
         nqp = _clamp_qp(qp + QP_STEP, cfg) if nxt < kbps else qp
         return _decision(
             kbps=nxt,
@@ -312,6 +340,23 @@ def decide(
             cfg=cfg,
             good=0,
             bad=bad + 1,
+            underfill=0,
+        )
+
+    encoder_slow = (
+        sig.video_fps is not None
+        and 5.0 <= float(sig.video_fps) < 28.0
+        and int(state.kbps) < int(cfg.min_kbps)
+    )
+    if encoder_slow and int(state.kbps) < ceiling:
+        return _decision(
+            kbps=ceiling,
+            qp=qp,
+            changed=True,
+            reason=f"encoder_slow:fps={sig.video_fps}:to={ceiling}",
+            cfg=cfg,
+            good=0,
+            bad=0,
             underfill=0,
         )
 
@@ -332,7 +377,7 @@ def decide(
     good += 1
 
     # No-loss climb toward Samsung max (init → max), and walk QP off stall-max.
-    at_ceiling = kbps >= _clamp_kbps(10**9, cfg, sig.link_capacity_mbps)
+    at_ceiling = kbps >= ceiling
     if good >= 3:
         nxt = kbps
         if not at_ceiling:
@@ -341,7 +386,7 @@ def decide(
                 nxt = min(int(cfg.init_kbps), max(toward, int(kbps * INCREASE_FACTOR)))
             else:
                 nxt = int(kbps * INCREASE_FACTOR)
-            nxt = _clamp_kbps(nxt, cfg, sig.link_capacity_mbps)
+            nxt = _clamp_kbps(nxt, cfg, sig.link_capacity_mbps, retry_ratio=retry_ratio)
         step = _qp_recover_step(qp, cfg)
         nqp = _clamp_qp(qp - step, cfg) if step else qp
         if nxt != kbps or nqp != qp:

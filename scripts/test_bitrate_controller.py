@@ -89,8 +89,8 @@ class BitrateControllerTest(unittest.TestCase):
         self.assertLess(d.kbps, 10000)
         self.assertIn("loss_rtcp", d.reason)
 
-    def test_idr_burst_treated_as_stall(self):
-        """Sink wfd_idr_request burst = decoder starved, not iw retry%."""
+    def test_idr_burst_does_not_cut_a_clean_link(self):
+        """An IDR request asks for a keyframe. It is not a reason to cut."""
         cfg = bc.BitrateConfig()
         st = bc.BitrateState(kbps=10000, qp=22)
         d = bc.decide(
@@ -99,20 +99,9 @@ class BitrateControllerTest(unittest.TestCase):
             cfg,
             cooldown_ok=True,
         )
-        self.assertTrue(d.changed)
-        self.assertLess(d.kbps, 10000)
-        self.assertIn("idr=", d.reason)
-        ok, why = bc.should_apply_encode(
-            applied_kbps=10000,
-            applied_qp=22,
-            desired_kbps=d.kbps,
-            desired_qp=d.qp,
-            reason=d.reason,
-            now=20.0,
-            last_apply_ts=12.0,
-        )
-        self.assertTrue(ok, why)
-        self.assertTrue(why.startswith("urgent:"))
+        self.assertFalse(d.changed)
+        self.assertEqual(d.kbps, 10000)
+        self.assertNotIn("idr=", d.reason)
 
     def test_tx_failed_treated_as_stall(self):
         cfg = bc.BitrateConfig()
@@ -304,6 +293,28 @@ class BitrateControllerTest(unittest.TestCase):
     def test_fps_zero_is_not_air_stall(self):
         sig = bc.LinkSignals(stalled=False, video_fps=0.0, tx_failed_delta=0)
         self.assertFalse(bc._is_stall(sig))
+
+    def test_air_budget_subtracts_lpcm_and_retries(self):
+        # 12 Mbps PHY, 20% retries: 0.75 * 12 * 0.8 - 1.536 = 5.664 Mbps.
+        budget = bc.air_budget_kbps(12.0, 0.20)
+        self.assertEqual(budget, 5664)
+        cfg = bc.config_for_band(band_5ghz=True)
+        self.assertEqual(bc._clamp_kbps(10**9, cfg, 72.2), bc.DEFAULT_MAX_KBPS)
+        low = bc._clamp_kbps(10**9, cfg, 12.0, retry_ratio=0.20)
+        self.assertEqual(low, 5664)
+
+    def test_encoder_slow_below_floor_returns_to_ceiling(self):
+        cfg = bc.config_for_band(band_5ghz=True)
+        st = bc.BitrateState(kbps=1625, qp=18)
+        d = bc.decide(
+            st,
+            bc.LinkSignals(video_fps=12.0, link_capacity_mbps=72.2, tx_failed_delta=0),
+            cfg,
+            cooldown_ok=True,
+        )
+        self.assertTrue(d.changed)
+        self.assertEqual(d.kbps, bc.DEFAULT_MAX_KBPS)
+        self.assertIn("encoder_slow", d.reason)
 
     def test_fps_sag_is_not_air_stall(self):
         """Local capture drops sit in this band. The link is a separate signal."""
