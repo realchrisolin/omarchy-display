@@ -68,6 +68,16 @@ ENCODE_ENV_FILE="$STATE_DIR/encode.env"
 # wf-recorder polls this and reopens the encoder in-process. A bitrate
 # apply must not SIGUSR1 capture: that resets PTS and the audio clock.
 ENCODE_RATE_FILE="$STATE_DIR/encode.rate"
+# Epoch seconds. restart_video holds encode.rate until one GOP after it returns.
+CAPTURE_REBIND_UNTIL_FILE="$STATE_DIR/capture-rebind.until"
+encode_rate_held() {
+  local until now
+  [[ -f "$CAPTURE_REBIND_UNTIL_FILE" ]] || return 1
+  until="$(tr -dc '0-9' <"$CAPTURE_REBIND_UNTIL_FILE")"
+  [[ -n "$until" ]] || return 1
+  now="$(date +%s)"
+  (( now < until ))
+}
 write_encode_rate_from_env() {
   python3 - "$ENCODE_ENV_FILE" "$ENCODE_RATE_FILE" <<'PY'
 import re
@@ -1574,9 +1584,9 @@ while stack:
 PY
 }
 
-# Stop wf-recorder/ffmpeg only — leave FluxCast RTSP/P2P up. Used before
-# Hyprland geometry changes on the capture output so screencopy is not attached
-# to a monitor mid-resize (that path freezes the session / freezes the sink).
+# Stop wf-recorder/ffmpeg/gst-launch only — leave FluxCast RTSP/P2P up.
+# Used before Hyprland geometry changes on the capture output so screencopy
+# is not attached to a monitor mid-resize (that path freezes the session).
 pause_extend_capture() {
   local tracked=""
   mark_capture_paused
@@ -1601,7 +1611,8 @@ for pid in os.listdir("/proc"):
         or (base == "ffmpeg" and "h264_vaapi" in cmd)
         or (base == "ffmpeg" and "libx264" in cmd and "pipe:0" in cmd)
     )
-    if wf_match or ffmpeg_match:
+    gst_match = "gst-launch" in cmd and "vah264enc" in cmd
+    if wf_match or ffmpeg_match or gst_match:
         # Never kill the FluxCast python RTSP process here.
         if "src/main.py" in cmd:
             continue
@@ -1665,7 +1676,10 @@ for pid in os.listdir("/proc"):
         or (base == "ffmpeg" and "h264_vaapi" in cmd)
         or (base == "ffmpeg" and "libx264" in cmd and "pipe:0" in cmd)
     )
-    if wf_match or ffmpeg_match:
+    # portal-lpcm encodes with gst-launch, not wf-recorder. pw-cat is
+    # audio only and must not keep ensure-capture from noticing a dead encoder.
+    gst_match = "gst-launch" in cmd and "vah264enc" in cmd
+    if wf_match or ffmpeg_match or gst_match:
         alive += 1
         continue
     if base == "ffmpeg":
@@ -1806,6 +1820,17 @@ restart_extend_capture() {
   if [[ "${MIRACAST_FORCE_RESTART:-}" != "1" && "$quick" != "force" ]] && in_play_sigusr1_grace; then
     flux_pid="$(fluxcast_pid || true)"
     echo "[miracast-ctl] restart-capture deferred (PLAY SIGUSR1 grace ${PLAY_GRACE_S}s)" >>"$LOG_DIR/cast.log"
+    echo "restarted=false healthy=true pid=${flux_pid}"
+    return 0
+  fi
+  # portal-lpcm encodes on the GPU from the open screen share. Rebuilding
+  # it resets the picture and looks like a tear. Bitrate knobs do not
+  # apply to vah264enc CQP, so the signal has nothing to change.
+  flux_pid="$(fluxcast_pid || true)"
+  if [[ "${MIRACAST_FORCE_RESTART:-}" != "1" && "$quick" != "force" && -n "$flux_pid" ]] \
+    && tr '\0' ' ' <"/proc/${flux_pid}/cmdline" 2>/dev/null | grep -q 'portal-lpcm'; then
+    rm -f "$CAPTURE_PAUSED_FILE"
+    echo "[miracast-ctl] restart-capture skipped (portal-lpcm)" >>"$LOG_DIR/cast.log"
     echo "restarted=false healthy=true pid=${flux_pid}"
     return 0
   fi
@@ -7423,7 +7448,7 @@ print("1" if v in (True,1,"1","true","yes","on") else "0")
       --protocol wfd \
       --wfd-peer "$peer" \
       --monitor "$monitor" \
-      --wfd-capture-backend wf-recorder \
+      --wfd-capture-backend "${FLUXCAST_WFD_CAPTURE_BACKEND:-wf-recorder}" \
       --wfd-aosp-pmt-pid \
       --wfd-p2p-backend wpas \
       --wfd-go-intent "$go_intent" \
@@ -8139,8 +8164,13 @@ PY
   }
   # Write encode.env and encode.rate. A running wf-recorder polls the
   # rate file and reopens the encoder. Do not SIGUSR1: that rebuilds
-  # capture and steps the program clock.
-  write_encode_env_from_settings >/dev/null || true
+  # capture and steps the program clock. Skip the rate file while a
+  # capture rebind is in flight and for one GOP after it.
+  if encode_rate_held; then
+    echo "$(date -Iseconds) [miracast-ctl] encode.rate held during capture rebind" >>"$LOG_DIR/cast.log"
+  else
+    write_encode_env_from_settings >/dev/null || true
+  fi
   restarted=false
   echo "$(date -Iseconds) [miracast-ctl] set-bitrate-kbps $out restarted=$restarted (in-place rate file)" >>"$LOG_DIR/cast.log"
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d["captureRestarted"]=sys.argv[2]=="true"; print(json.dumps(d,separators=(",",":")))' \
@@ -8203,7 +8233,11 @@ PY
     emit '{"ok":false,"error":"congestion-cut failed"}'
     return 1
   }
-  write_encode_env_from_settings >/dev/null || true
+  if encode_rate_held; then
+    echo "$(date -Iseconds) [miracast-ctl] encode.rate held during capture rebind" >>"$LOG_DIR/cast.log"
+  else
+    write_encode_env_from_settings >/dev/null || true
+  fi
   restarted=false
   echo "$(date -Iseconds) [miracast-ctl] congestion-cut $out restarted=$restarted (in-place rate file)" >>"$LOG_DIR/cast.log"
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d["captureRestarted"]=sys.argv[2]=="true"; print(json.dumps(d,separators=(",",":")))' \
