@@ -5719,22 +5719,16 @@ try:
     settings = json.loads(settings_raw)
 except Exception:
     settings = {}
-# FluxCast python may have died while the USB GO is still up (LG still
-# shows kenya connected). Do not force idle — the dropdown uses phase.
-# When the link is down, clear connecting/streaming *and* stale error so the
-# bar does not keep "link dropped" forever after a dead sink.
-if link_up == "true":
-    if data.get("phase") not in ("dhcp", "rtsp", "streaming"):
-        data["phase"] = "dhcp"
-    data["message"] = data.get("message") or "P2P up; waiting for sink IP / RTSP"
-elif data.get("phase") in (
+# The cast process is already gone. A leftover group interface is not
+# a handshake. Reporting dhcp here keeps the dropdown on Connecting.
+if data.get("phase") in (
     "connecting", "dhcp", "rtsp", "streaming", "scanning", "error",
 ):
     data["phase"] = "idle"
     data["message"] = "Idle"
 data["running"] = False
 data["pid"] = None
-data["linkUp"] = link_up == "true"
+data["linkUp"] = False
 data["mode"] = settings.get("mode") or data.get("mode") or "mirror"
 pos = settings.get("extendPosition") or data.get("extendPosition") or "right"
 if pos not in ("right", "left", "above", "below"):
