@@ -66,11 +66,9 @@ function isParkedVirtual(monitor) {
 // only; place-virtual-head owns the real output.
 function isPreviewable(monitor) {
   if (!monitor) return false
-  if (monitor.connected === false) {
-    var dw = Number(monitor.width) || 0
-    var dh = Number(monitor.height) || 0
-    return dw > 0 && dh > 0
-  }
+  // Remembered unplugged monitors stay in the layout file. They are not
+  // shown in the dropdown; the list would only grow.
+  if (monitor.connected === false) return false
   if (isArrangeable(monitor)) return true
   if (!isVirtualHead(monitor)) {
     // Connected but software-disabled: still a head (wlr enabled=0).
@@ -83,15 +81,15 @@ function isPreviewable(monitor) {
   return w > 0 && h > 0
 }
 
-// Hyprland on kenya (ICC fork) reports disabled=true on the focused, DPMS-on
-// eDP. Trust size + DPMS/focus; only skip a disabled output that is not presenting.
+// Hyprland on kenya (ICC fork) reports disabled=true on the focused eDP while
+// that panel is actually on. Trust focus for that case. A disabled panel that
+// is not focused is off, even when dpmsStatus stays true (external-only).
 function isPresenting(monitor) {
   if (!monitor) return false
   var w = Number(monitor.width) || 0
   var h = Number(monitor.height) || 0
   if (w <= 0 || h <= 0) return false
   if (monitor.focused) return true
-  if (monitor.dpmsStatus === true) return true
   if (monitor.disabled === true) return false
   return true
 }
@@ -518,9 +516,10 @@ function shouldHoldLayout(status, lockPresent) {
 // time: each command reloads the config, which brings the service back here
 // for the next one (external-only while mirroring first ends the mirror).
 // Only acts while a laptop screen and an enabled external display are both
-// connected; Omarchy itself turns the laptop screen back on and ends
-// mirroring when the last external display goes away. "extend" never acts on
-// its own, so a laptop screen turned off by other means stays off.
+// connected. A parked Miracast head is not that external: counting it kept
+// the laptop panel off after the HDMI cable was unplugged. When the last
+// real external is gone, turn the laptop panel back on. "extend" never acts
+// on its own, so a laptop screen turned off by other means stays off.
 function externalModeCommand(monitors, mode) {
   var list = monitors || []
   var internal = null
@@ -528,11 +527,18 @@ function externalModeCommand(monitors, mode) {
   for (var i = 0; i < list.length; i++) {
     if (isInternal(list[i])) {
       if (!internal) internal = list[i]
+    } else if (!list[i].disabled && isVirtualHead(list[i]) && !isParkedVirtual(list[i])) {
+      externals.push(list[i])
     } else if (!list[i].disabled && !isVirtualHead(list[i])) {
       externals.push(list[i])
     }
   }
-  if (!internal || externals.length === 0) return null
+  if (!internal) return null
+  if (externals.length === 0) {
+    if (mode === "external-only" && internal.disabled)
+      return ["omarchy-hyprland-monitor-internal", "on"]
+    return null
+  }
 
   // hyprctl reports the mirrored output by id ("0"); accept its name too.
   var mirrored = externals.some(function(monitor) {
@@ -641,7 +647,8 @@ function displayRows(monitors) {
       continue
     }
     var connected = m.connected !== false
-    var enabled = connected && isPresenting(m)
+    if (!connected) continue
+    var enabled = isPresenting(m)
     if (enabled) count++
     list.push({
       name: String(m.name || ""),
@@ -1462,25 +1469,56 @@ function cursorRescue(monitors, cursor, primaryName) {
   for (var i = 0; i < list.length; i++) {
     var box = logicalBox(list[i])
     if (box.w <= 0 || box.h <= 0) continue
-    if (String(list[i].name) === String(primaryName)) primary = box
+    box.name = String(list[i].name || "")
+    if (String(list[i].name) === String(primaryName)) primary = { box: box, monitor: list[i] }
     if (!pointInBox(box, x, y)) continue
     if (isVirtualHead(list[i])) {
       if (!virtualHit) virtualHit = box
-    } else {
+    } else if (isPresenting(list[i])) {
       onPhysical = true
     }
   }
-  if (onPhysical || !primary) return null
-  var dx = x - (virtualHit ? virtualHit.x : primary.x)
-  var dy = y - (virtualHit ? virtualHit.y : primary.y)
-  if (virtualHit && virtualHit.w > 0) dx = dx * primary.w / virtualHit.w
-  if (virtualHit && virtualHit.h > 0) dy = dy * primary.h / virtualHit.h
-  dx = Math.max(0, Math.min(primary.w - 1, Math.round(dx)))
-  dy = Math.max(0, Math.min(primary.h - 1, Math.round(dy)))
-  var nx = primary.x + dx
-  var ny = primary.y + dy
+  var landing = null
+  if (primary && isPresenting(primary.monitor)) landing = primary.box
+  if (!landing) {
+    for (var k = 0; k < list.length; k++) {
+      if (isVirtualHead(list[k]) || !isPresenting(list[k])) continue
+      var candidate = logicalBox(list[k])
+      candidate.name = String(list[k].name || "")
+      landing = candidate
+      if (list[k].focused) break
+    }
+  }
+  if (onPhysical || !landing) return null
+  var dx = x - (virtualHit ? virtualHit.x : landing.x)
+  var dy = y - (virtualHit ? virtualHit.y : landing.y)
+  if (virtualHit && virtualHit.w > 0) dx = dx * landing.w / virtualHit.w
+  if (virtualHit && virtualHit.h > 0) dy = dy * landing.h / virtualHit.h
+  dx = Math.max(0, Math.min(landing.w - 1, Math.round(dx)))
+  dy = Math.max(0, Math.min(landing.h - 1, Math.round(dy)))
+  var nx = landing.x + dx
+  var ny = landing.y + dy
   if (nx === x && ny === y) return null
-  return { x: nx, y: ny }
+  return { x: nx, y: ny, monitor: landing.name }
+}
+
+// The pointer is on the parked head, which is off the visible screen.
+// A placed cast is left alone. Returns null when a visible panel already
+// has the pointer, or when no visible panel exists yet.
+function rescueParkedCursor(monitors, cursor) {
+  var x = Number(cursor && cursor.x) || 0
+  var y = Number(cursor && cursor.y) || 0
+  var list = monitors || []
+  var parked = false
+  var primaryName = ""
+  for (var i = 0; i < list.length; i++) {
+    if (isInternal(list[i]) && !primaryName) primaryName = String(list[i].name)
+    if (!isParkedVirtual(list[i])) continue
+    var box = logicalBox(list[i])
+    if (pointInBox(box, x, y)) parked = true
+  }
+  if (!parked) return null
+  return cursorRescue(list, cursor, primaryName)
 }
 
 // After a monitor moves, keep a pointer that was on a physical output on that
@@ -1551,7 +1589,11 @@ function tilesFromMonitors(monitors, stack, monitorSettings, order) {
   var byName = {}
   for (var p = 0; p < packed.length; p++) byName[packed[p].name] = packed[p]
   var active = activeStack(monitors, stack)
-  var previewable = (monitors || []).filter(isPreviewable)
+  // A parked head stays in Hyprland after the session ends. It is not a
+  // display in the dropdown.
+  var previewable = (monitors || []).filter(function(monitor) {
+    return isPreviewable(monitor) && !isParkedVirtual(monitor)
+  })
   var shared = sharedDescriptions(previewable.filter(isPackable))
   var list = previewable.map(function(monitor) {
     var geom = isVirtualHead(monitor) ? monitor : withSavedGeometry(monitor, shared, monitorSettings)
@@ -2007,6 +2049,7 @@ if (typeof module !== "undefined") {
     boxHitsPackable: boxHitsPackable,
     landingLuaForConnect: landingLuaForConnect,
     cursorRescue: cursorRescue,
+    rescueParkedCursor: rescueParkedCursor,
     cursorFollow: cursorFollow,
     parkedOutputs: parkedOutputs,
     moveItem: moveItem,

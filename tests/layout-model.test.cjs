@@ -140,6 +140,10 @@ test("kenya Hyprland disabled=true on a live eDP is still arranged", () => {
   }
   assert.equal(Model.isPresenting(edp), true)
   assert.equal(Model.isArrangeable(edp), true)
+  const externalOnly = { ...edp, focused: false }
+  assert.equal(Model.isPresenting(externalOnly), false)
+  const rows = Model.displayRows([externalOnly])
+  assert.equal(rows.displays[0].enabled, false)
   const tiles = Model.tilesFromMonitors([edp, virt], {}, {}, ["eDP-1", "persistent-miracast"])
   assert.deepEqual(tiles.map(t => t.name), ["eDP-1", "persistent-miracast"])
 })
@@ -361,7 +365,15 @@ test("a reconnect does not teleport a cursor that is already on the laptop", () 
 test("a cursor on the Miracast head returns to the same spot on the laptop", () => {
   const edp = { name: "eDP-1", x: 1920, y: 0, width: 1920, height: 1080, scale: 1, transform: 0 }
   const tv = { name: "persistent-miracast", x: 0, y: 0, width: 1920, height: 1080, scale: 1, transform: 0, miracast: true }
-  assert.deepEqual(Model.cursorRescue([edp, tv], { x: 400, y: 200 }, "eDP-1"), { x: 2320, y: 200 })
+  assert.deepEqual(Model.cursorRescue([edp, tv], { x: 400, y: 200 }, "eDP-1"), { x: 2320, y: 200, monitor: "eDP-1" })
+})
+
+test("a cursor on the parked head leaves a disabled laptop for the visible panel", () => {
+  const edp = { name: "eDP-1", x: 0, y: 0, width: 1920, height: 1080, scale: 1, transform: 0, disabled: true, focused: false }
+  const hdmi = { name: "HDMI-A-1", x: 1920, y: 0, width: 1920, height: 1080, scale: 1, transform: 0, disabled: false, focused: true }
+  const parked = { name: "persistent-miracast", x: -12000, y: 0, width: 1920, height: 1080, scale: 1, transform: 0, disabled: false, miracast: true }
+  assert.deepEqual(Model.rescueParkedCursor([edp, hdmi, parked], { x: -11000, y: 200 }), { x: 2920, y: 200, monitor: "HDMI-A-1" })
+  assert.equal(Model.rescueParkedCursor([edp, hdmi, { ...parked, x: 1536 }], { x: 1600, y: 200 }), null)
 })
 
 test("sliding eDP keeps the cursor on the same laptop pixel", () => {
@@ -745,6 +757,19 @@ test("externalModeCommand acts only with a laptop screen and an external display
   assert.equal(Model.externalModeCommand([internal, external], "extend"), null)
   // Nothing to do without an external display, or on a desktop.
   assert.equal(Model.externalModeCommand([internal], "external-only"), null)
+  const parked = {
+    name: "persistent-miracast", disabled: false, width: 1920, height: 1080,
+    scale: 1, x: -12000, y: 0, mirrorOf: "none"
+  }
+  assert.deepEqual(
+    Model.externalModeCommand([{ ...internal, disabled: true }, parked], "external-only"),
+    ["omarchy-hyprland-monitor-internal", "on"]
+  )
+  const placed = { ...parked, x: 1536 }
+  assert.equal(
+    Model.externalModeCommand([{ ...internal, disabled: true }, placed], "external-only"),
+    null
+  )
   assert.equal(Model.externalModeCommand([internal, { ...external, disabled: true }], "mirror"), null)
   assert.equal(Model.externalModeCommand([external], "external-only"), null)
 })
@@ -968,16 +993,15 @@ test("mergeKnownMonitors adds a remembered unplugged display and not a second Mi
   assert.equal(stubs[0].width, 1920)
   assert.equal(stubs[0].height, 1080)
   assert.equal(Model.isArrangeable(stubs[0]), false)
-  assert.equal(Model.isPreviewable(stubs[0]), true)
+  assert.equal(Model.isPreviewable(stubs[0]), false)
   const virt = merged.filter(function(m) { return m.name === "persistent-miracast" })
   assert.equal(virt.length, 1)
   const lua = Model.physicalReloadLua(merged, layout)
   assert.equal(lua.indexOf("BOE Display") < 0, true)
   const tiles = Model.tilesFromMonitors(merged, {}, layout.monitors, layout.order)
-  const boe = tiles.filter(function(t) { return t.key === "BOE Display L56051794302" })[0]
-  assert.ok(boe)
-  assert.equal(boe.connected, false)
-  assert.match(boe.port, /disconnected/)
+  assert.equal(tiles.some(function(t) { return t.key === "BOE Display L56051794302" }), false)
+  const rows = Model.displayRows(merged)
+  assert.equal(rows.displays.some(function(d) { return d.connected === false }), false)
 })
 
 test("mergeKnownMonitors does not duplicate a live USB-C panel", () => {
@@ -996,8 +1020,7 @@ test("disabled Miracast head is disabled; a parked head stays disconnected", () 
   assert.equal(offTiles[0].enabled, false)
   assert.match(offTiles[0].port, /disabled/)
   const parkedTiles = Model.tilesFromMonitors([parked], {}, {}, [])
-  assert.match(parkedTiles[0].port, /disconnected/)
-  assert.equal(parkedTiles[0].port.indexOf("disabled") >= 0, false)
+  assert.equal(parkedTiles.length, 0)
 })
 
 test("connected but disabled head stays previewable", () => {

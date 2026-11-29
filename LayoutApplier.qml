@@ -61,7 +61,7 @@ QtObject {
 
   // Order file and monitor list in one process, split by an ASCII record separator.
   property Process readProc: Process {
-    command: ["bash", "-c", "cat -- \"$1\" 2>/dev/null; printf '\\036'; hyprctl monitors all -j", "_", root.orderPath]
+    command: ["bash", "-c", "cat -- \"$1\" 2>/dev/null; printf '\\036'; hyprctl monitors all -j; printf '\\036'; hyprctl cursorpos -j", "_", root.orderPath]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -71,6 +71,9 @@ QtObject {
         root._forcedLayout = null
         var monitors = []
         try { monitors = JSON.parse(parts[1] || "[]") } catch (e) { monitors = [] }
+        var cursor = {}
+        try { cursor = JSON.parse(parts[2] || "{}") } catch (e) { cursor = {} }
+        root._rescueCursor(monitors, cursor)
 
         // The laptop-screen mode goes first: Omarchy's command reloads the
         // config, and the reload brings the service back here.
@@ -125,6 +128,24 @@ QtObject {
         root.evalProc.running = true
       }
     }
+  }
+
+  function _rescueCursor(monitors, cursor) {
+    if (root.cursorProc.running) return
+    var rescue = LayoutModel.rescueParkedCursor(monitors, cursor)
+    if (!rescue) return
+    var mon = String(rescue.monitor || "").replace(/[^A-Za-z0-9._-]/g, "")
+    var x = Math.round(Number(rescue.x) || 0)
+    var y = Math.round(Number(rescue.y) || 0)
+    var focus = mon ? "hyprctl dispatch \"hl.dsp.focus({ monitor = '" + mon + "' })\"; " : ""
+    // Only while Hyprland's console is in front. A cursor move from
+    // another VT is the lock this machine hits.
+    root.cursorProc.command = ["bash", "-c", "test \"$(cat /sys/class/tty/tty0/active)\" = tty1 || exit 0; " + focus + "hyprctl dispatch \"hl.dsp.cursor.move({ x = " + x + ", y = " + y + " })\""]
+    root.cursorProc.running = true
+  }
+
+  property Process cursorProc: Process {
+    stdout: StdioCollector { waitForEnd: true }
   }
 
   property Process modeProc: Process {
