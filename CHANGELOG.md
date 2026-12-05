@@ -23,6 +23,10 @@ Bar entry is `DisplayPanel.qml` (`Panel.qml` is kept for merging upstream).
 
 ### Changed
 
+- Capture notes now match the path that connected on stock Hyprland 0.57.2:
+  the fork `wf-recorder` holds each DMA-BUF until VAAPI unrefs it and takes
+  the next frame from the compositor callback. The present-copy compositor
+  build is not part of that path.
 - DISPLAY SETTINGS keeps a remembered wired display after it is unplugged,
   and a connected head after it is turned off. On/Off is the existing display
   toggle. Miracast off sets `disabled`; on while streaming calls

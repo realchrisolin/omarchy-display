@@ -1,7 +1,12 @@
 # Handoff: Hyprland ICC screenshare redraw fix
 
-Last updated: 2026-09-13  
-Status: **validated locally**; fork branch **pushed** (`a73e6bd8`); **upstream PR not opened**
+Last updated: 2026-12-05  
+Status: **historical.** A Miracast Extend session connected on 2026-12-05
+with stock `/usr/bin/Hyprland` 0.57.2 (`11cbc6c`) and the fork `wf-recorder`.
+The present-copy binary in `~/.local/hyprland-icc-fix` was not running.
+0.57.2 still schedules a monitor screencopy frame only on the first share,
+so this note stays for the case where typed text waits for pointer motion.
+Upstream PR not opened. Earlier validation used fork commit `a73e6bd8`.
 
 ## Goal
 

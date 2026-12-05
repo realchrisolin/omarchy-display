@@ -60,7 +60,7 @@ This is the important fork for Hyprland CPU.
 |--|---------------------------|----------------------------------|
 | **Binary** | Distro `/usr/bin/wf-recorder` (0.6.0) | Local build of PR #347 (+ SIGINT fix) |
 | **Wayland API** | `zwlr_screencopy_manager_v1` | `ext_image_copy_capture_manager_v1` |
-| **Hyprland** | Supported for years | Needs a recent Hyprland that **advertises** ICC (e.g. 0.56.x) |
+| **Hyprland** | Stock 0.57.2 advertises wlr. A 2026-12-05 Extend connection used this column on `/usr/bin/Hyprland` 0.57.2 with the fork recorder, not the present-copy binary | 0.57.2 also advertises `ext_image_copy_capture`. Both protocols share `CScreenshareFrame::share`, which schedules a monitor frame only on the first share |
 | **Compositor cost** | High on busy/Extend sessions (~**80%** one core in our Miracast A/B) | Much lower (~**15%** one core) |
 | **Availability** | Every Arch install with `wf-recorder` | **Manual build** until upstream + packaging |
 | **Omarchy default** | **Yes** (`PATH`) | **Opt-in** via `wfRecorderBin` / env |
@@ -73,9 +73,12 @@ DMA-BUF** once capture is healthy.
 
 **Damage-aware vs continuous (`-D`):** Omarchy defaults to damage-aware (omit
 `-D`), including the **LPCM** path (FluxCast honors
-`FLUXCAST_WFD_WF_RECORDER_DAMAGE`). With ICC, Hyprland may still wait for
-content change after the first frame unless present-scheduling is patched;
-force continuous with `FLUXCAST_WFD_WF_RECORDER_DAMAGE=0` if typing lags.
+`FLUXCAST_WFD_WF_RECORDER_DAMAGE`). On Hyprland 0.57.2 a monitor share
+schedules a frame only the first time, for both wlr and ICC. The fork
+`wf-recorder` waits for the compositor frame callback instead of sampling
+on its own timer, and it holds the DMA-BUF until FFmpeg unrefs the frame.
+Force continuous with `FLUXCAST_WFD_WF_RECORDER_DAMAGE=0` if typing lags.
+The present-copy compositor fork is not required for the connection.
 Cadence A/B (CPU + `intel_gpu_top`): [BENCHMARKS.md](BENCHMARKS.md).
 
 **Auto-pick the best measured profile** (ICC vs stock × dmabuf/vaapi/cpu +
@@ -336,12 +339,19 @@ Design notes (AOSP-inspired wire layout, not a build recipe):
 **Symptom:** keystrokes / cursor on the Extend head appear late on the TV until
 the pointer moves. `grim` of the head already shows the glyphs — not an IRQ issue.
 
-**Cause:** Hyprland ICC only `scheduleFrame`s on the *first* capture; wlr does it
-every frame. Headless Miracast keeps a stale FB until something forces a present.
+**Cause:** On Hyprland 0.57.2, `CScreenshareFrame::share` schedules a frame
+only for the first monitor share, or for every workspace share. wlr and ICC
+both use that function. A headless output has no vblank of its own, so later
+frames wait for some other present. The 0.56 split, where wlr damaged every
+share and ICC did not, is gone.
 
-**Fix we ship:** `hyprland-plugins/icc-present-kick/` — tick listener that kicks
-pending screenshare presents (no private hooks). `miracast-ctl` loads it when
-`PROTO=icc` and unloads on stop.
+**What connected:** stock `/usr/bin/Hyprland` 0.57.2 plus the fork
+`wf-recorder` (DMA-BUF QVBR, buffer held until VAAPI unrefs it). The
+present-copy binary was not in that session. `icc-present-kick` was not
+loaded. Rebuild that plugin against the running Hyprland commit if typed
+text stays in `grim` and arrives on the TV only after the pointer moves.
+`miracast-ctl` still loads it from USB unpark when `PROTO=icc`, and unloads
+it on stop. A Wi-Fi extend does not load it today.
 
 ```bash
 make -C hyprland-plugins/icc-present-kick
@@ -349,8 +359,9 @@ make -C hyprland-plugins/icc-present-kick
 
 | Mode | Settings | Notes |
 |------|----------|--------|
-| **ICC + kick plugin** | `wfRecorderBin` → ICC build, `wfRecorderProto: icc` | Preferred (GPU) |
-| **Stock wlr** | `/usr/bin/wf-recorder`, `proto: wlr` | Fallback if plugin missing |
+| **Fork wlr + DMA-BUF** | `wfRecorderBin` → `fix/hyprland-sigint-teardown` build, `proto: wlr` | Connected on stock Hyprland 0.57.2 |
+| **ICC + kick plugin** | `wfRecorderBin` → ICC build, `wfRecorderProto: icc` | For the headless text stall, after the plugin is rebuilt for 0.57.2 |
+| **Distro wlr** | `/usr/bin/wf-recorder`, `proto: wlr` | Connects. QVBR undershoots, and DMA surfaces can be reused while VAAPI still reads them |
 
 
 ---

@@ -181,7 +181,7 @@ Override in `~/.config/omarchy-miracast/settings.json` (merged with
 | `audioEnabled` | `true` | PipeWire/Pulse **Miracast** null sink; FluxCast captures **`miracast.monitor`**. If the sink lists LPCM, FluxCast muxes WFD **`stream_type=0x83`** (hotyeah / many Realtek dongles are LPCM-only — AAC is silent). AAC only when LPCM is absent or `FLUXCAST_WFD_FORCE_AAC=1`. Do **not** use ffmpeg `aresample=async` (held ~0.5 s). Keep the Miracast sink near **100%**. See [BUILD.md §6](BUILD.md). |
 | `autoSwitchAudioOutput` | `true` | Panel: **Automatically switch audio output**. On: default sink → Miracast at PLAY (speakers held during connect). Off: leave the currently selected output; still create the Miracast sink for manual routing / capture. |
 | `softwareCursors` | `true` | Force SW cursors so the pointer appears on the TV (HW cursor plane is not captured). |
-| `wfRecorderBin` | unset | Absolute path to a custom `wf-recorder`. **Required for QVBR target hit** (build with `rc_min_rate` apply). Empty = PATH stock (undershoots QVBR to ~3 Mbps). ICC/PR #347 optional for capture pacing; see [BUILD.md §7](BUILD.md). |
+| `wfRecorderBin` | unset | Absolute path to the fork `wf-recorder` (`fix/hyprland-sigint-teardown`). It applies `rc_min_rate` and `gop_size`, holds each DMA-BUF until VAAPI unrefs the frame, and requests the next frame from the compositor callback. Empty = PATH stock, which undershoots QVBR to ~3 Mbps and can reuse a surface the encoder is still reading. ICC/PR #347 stays optional; see [BUILD.md §7](BUILD.md). |
 | `wfRecorderProto` | `auto` | `auto` / `icc` / `wlr`. `auto` upgrades to `icc` when a configured binary advertises ICC. Use `wlr` + stock binary if cast-head terminal keys feel buffered until the pointer moves. |
 | `wfRecorderDamage` | `"1"` | `"1"` = damage-aware (omit `wf-recorder -D`); `"0"` = continuous `-D`. Set by `scripts/recommend-cast-profile.py --apply` or manually. |
 | `captureEncode` | `dmabuf` | Render engine: `dmabuf` \| `vaapi` (GPU pipe) \| `cpu`. |
@@ -250,7 +250,7 @@ interactive latency, and AOSP `Converter.cpp` (**CBR**, ~1 s IDR).
 
 | Knob | Interactive profile (kenya / hotyeah) | Why |
 |------|----------------------------------------|-----|
-| RC | **CBR** (`h264_vaapi`) | AOSP CBR. Intel QVBR undershoots (~0.2 Mbps) so a 3.5 Mbit VBV becomes seconds of lag. |
+| RC | **QVBR** on the fork `wf-recorder`, **CBR** on stock | The fork applies `minrate` (~70% of target) and `qmin`/`qmax`. A 2026-12-05 Extend session connected on stock Hyprland 0.57.2 with that binary at QVBR. Stock PATH `wf-recorder` still undershoots QVBR, so CBR remains the safe rate control there. |
 | HRD | **0.25 s** of target (`bufsize ≈ bitrate/4`) | Intel low-delay AVC. 0.1 s pumped quality on iHD. |
 | GOP | **60** at 1080p60 | AOSP-style 1 s IDR. wf-recorder must set `AVCodecContext.gop_size` or Intel uses ~2 s. |
 | `i_qfactor` | **1.0** | IDR same quantizer as P (no “refresh” flash). |
@@ -278,7 +278,16 @@ miracast-ctl set-quality-effective step:N   # Best fine-step only
 **Capture cadence:** Miracast Extend defaults to **damage-aware** capture
 (omit `wf-recorder -D`) so Hyprland only produces frames when the output
 changes — lower CPU, cursor still smooth. Force continuous grab with
-`FLUXCAST_WFD_WF_RECORDER_DAMAGE=0`.
+`FLUXCAST_WFD_WF_RECORDER_DAMAGE=0`. The fork recorder does not add its
+own timer between presents. The compositor frame callback is the clock,
+and each DMA-BUF stays held until VAAPI unrefs it.
+
+**Compositor:** that 2026-12-05 session used `/usr/bin/Hyprland` 0.57.2.
+The present-copy build under `~/.local/hyprland-icc-fix` was not running.
+Stock 0.57.2 still schedules a monitor screencopy frame only on the first
+share, so a headless output can keep typed text until the pointer moves.
+That is a separate check from a completed WFD connection. Workspace
+capture and `icc-present-kick` are the follow-ups if that stall shows up.
 
 **Optional ICC wf-recorder (PR #347):** not required. Default is the distro
 `wf-recorder` on `PATH` (wlr-screencopy). To opt into a local ICC build until
